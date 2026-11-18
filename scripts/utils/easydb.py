@@ -223,14 +223,18 @@ Session class handles all Session API applications
 class Session:
     _session, _token, _header, _content, _plugins, _password, _login = "", "", "", "", "", "", ""
     
-    def __init__(self, server):
+    def __init__(self, server, client_id=None, client_secret=None):
         http = "http://"
         if server.startswith("http"):
             http = ""
+        server = server.rstrip("/")
 
-        self.new_session = http + server + "/api/v1/session"
-        self.auth_session = http + server + "/api/v1/session/authenticate"
-        self.deauth_session = http + server + "/api/v1/session/deauthenticate"
+        # fylr: OAuth2 replaces the easydb 5 /api/v1/session flow
+        self.client_id = client_id
+        self.client_secret = client_secret  # only for confidential clients; public clients have none
+        self.token_url = http + server + "/api/oauth2/token"
+        self.revoke_url = http + server + "/api/oauth2/revoke"
+        self.user_session = http + server + "/api/v1/user/session"
         self.search = http + server + "/api/v1/search"
         self.export = http + server + "/api/v1/export"
         self.plugin = http + server + "/api/v1/plugin"
@@ -292,9 +296,7 @@ def check_for_updates(ezdb, objecttype, lastUpdated):
     """
     Check if there are any updated objects since the last download.
     """
-    headers = {
-        "X-EasyDB-Token": ezdb.token
-    }
+    headers = auth_headers(ezdb)
     
     if objecttype == 'person':
         objecttypes = ['act_grpm_0103']
@@ -337,7 +339,7 @@ def check_for_updates(ezdb, objecttype, lastUpdated):
         # differentiate
         "tags": tags,
         "objecttypes": objecttypes,
-        "language": "de-DE",
+        "languages": ["de-DE"],
         "limit": 1,
         "offset": 0,
         "sort": [{"field": "_last_modified", "order": "DESC"}]
@@ -359,80 +361,72 @@ def check_for_updates(ezdb, objecttype, lastUpdated):
     return False    
 
 
-"""
-Create new session using URL directed towards database
-"""
+def auth_headers(ezdb):
+    """
+    Authorization header for all fylr API calls (OAuth2 bearer token).
+    """
+    return {"Authorization": f"Bearer {ezdb.token}"}
 
 
 def start_session(ezdb):
-    try:
-        logger.info("start session")
-        r = requests.get(ezdb.new_session)
-        check_status_code(r, True)
-    except requests.exceptions.ConnectionError as e:
-        server_url_error_message(ezdb.new_session, e)
-
-    ezdb.session = r
-    ezdb.header = r.headers
-
-    ezdb.token = getVal(r.json(), "token")
-    ezdb.content = r.json()
-
-
-"""
-Retrieve the same session using Token and plain url
-Compare instances to prove similarity
-"""
+    """
+    Kept for compatibility with the easydb 5 script. fylr has no separate
+    'create session' step: the OAuth2 token request in authenticate_session()
+    replaces it.
+    """
+    logger.info("start session (fylr: token is requested in authenticate_session)")
 
 
 def retrieve_current_session(ezdb):
-    payload = {
-        "token": ezdb.token
-    }
-
-    logger.info("retrieve current session, payload: %s" % json.dumps(payload, indent=4))
-    r = requests.get(ezdb.new_session, params=payload)
+    """
+    Returns the session information for the current access token.
+    """
+    r = requests.get(ezdb.user_session, headers=auth_headers(ezdb), timeout=30)
     check_status_code(r, True)
-
-    # proof that the session is the same
-    if getVal(r.json(), "instance") == getVal(ezdb.content, "instance"):
-        logger.info("retrieved correct session")
-
-
-"""
-Authenticate Session using authenticate url
-login and password credentials required, or email instead of login
-"""
+    return r.json()
 
 
 def authenticate_session(ezdb):
-    ezdb.login = ezdb.login
-    ezdb.password = ezdb.password
+    """
+    Obtain an OAuth2 access token with the password grant.
+    Requires ezdb.client_id (OAuth2 client of the fylr instance), login and password.
+    The password and the token are never logged.
+    """
+    if not ezdb.client_id:
+        logger.error("No OAuth2 client_id configured for the fylr instance")
+        exit(1)
 
-    payload = {
-        "token": ezdb.token,
-        "login": ezdb.login,
-        "password": ezdb.password
+    data = {
+        "grant_type": "password",
+        "client_id": ezdb.client_id,
+        "username": ezdb.login,
+        "password": ezdb.password,
     }
+    if ezdb.client_secret:
+        data["client_secret"] = ezdb.client_secret
 
-    logger.info("authenticate session, payload: %s" % json.dumps(payload, indent=4))
-    r = requests.post(ezdb.auth_session, params=payload)
+    logger.info("authenticate session (OAuth2 password grant), login: %s" % ezdb.login)
+    try:
+        r = requests.post(ezdb.token_url, data=data, timeout=30)
+    except requests.exceptions.ConnectionError as e:
+        server_url_error_message(ezdb.token_url, e)
     check_status_code(r, True)
-
-
-"""
-Deauthenticate session using deauthenticate url
-"""
+    ezdb.token = r.json()["access_token"]
 
 
 def deauthenticate_session(ezdb):
-    payload = {
-        "token": ezdb.token
-    }
-
-    logger.info("deauthenticate session, payload: %s" % json.dumps(payload, indent=4))
-    r = requests.post(ezdb.deauth_session, params=payload)
+    """
+    Revoke the access token (RFC 7009).
+    """
+    logger.info("deauthenticate session (revoke access token)")
+    r = requests.post(
+        ezdb.revoke_url,
+        data={"token": ezdb.token, "token_type_hint": "access_token"},
+        timeout=30,
+    )
     check_status_code(r)
+    ezdb.token = ""
+
 
     
 """
@@ -441,18 +435,15 @@ Functions for managing exports
 
 # check if export of a content type already exists, if yes, delete it
 def check_purge_export(ezdb):
-    tokenpayload = {
-        "token": ezdb.token
-    }
 
-    r = requests.get(ezdb.export, params=tokenpayload)
+    r = requests.get(ezdb.export, headers=auth_headers(ezdb))
     json_data = json.loads(r.content.decode('utf-8'))
     
     if (json_data['count'] > 0):
         logger.info(f"Number of existing exports: {json_data['count']}")    
         for ob in json_data['objects']:
             export_id = ob['export']['_id']
-            requests.delete(ezdb.export + "/" + str(export_id), params=tokenpayload)
+            requests.delete(ezdb.export + "/" + str(export_id), headers=auth_headers(ezdb))
         logger.info('Exports deleted')
     else:
         logger.info('No existing exports')
@@ -463,9 +454,7 @@ def get_object_ids_for_pools(ezdb, objecttype, pool_ids, page_size=1000):
     Return a list of internal object _id values for objects of `objecttype`
     that are members of the pools in `pool_ids`.
     """
-    headers = {
-        "X-EasyDB-Token": ezdb.token
-    }
+    headers = auth_headers(ezdb)
     object_ids = []
     offset = 0
 
@@ -475,7 +464,7 @@ def get_object_ids_for_pools(ezdb, objecttype, pool_ids, page_size=1000):
             "format": "standard",
             "type": "object",
             "objecttypes": [objecttype],
-            "language": "de-DE",
+            "languages": ["de-DE"],
             "limit": page_size,
             "offset": offset,
             "search": [
@@ -514,12 +503,9 @@ def get_object_ids_for_pools(ezdb, objecttype, pool_ids, page_size=1000):
 
 def create_export(ezdb, type_, pools, isSample, object_id_subset=None):
     logger.info('Creating export for {} object type'.format(type_))
-    tokenpayload = {
-        "token": ezdb.token
-    }    
-    export_object = Export(type_, pools)
+    export_object = Export(type_, isSample)
     export_dict = getExportDict(export_object, isSample, object_id_subset)
-    r = requests.put(ezdb.export, params=tokenpayload, data=json.dumps(export_dict))
+    r = requests.put(ezdb.export, headers={**auth_headers(ezdb), "Content-Type": "application/json"}, data=json.dumps(export_dict))
     check_status_code(r)
     export_creation_json = r.json()
     if 'code' in export_creation_json.keys():
@@ -531,32 +517,23 @@ def create_export(ezdb, type_, pools, isSample, object_id_subset=None):
 
 def start_export(ezdb, export_object):
     logger.info('Initiating export')
-    tokenpayload = {
-        "token": ezdb.token
-    }
     export_id = export_object.id
-    r = requests.post(ezdb.export + '/' + str(export_id) + '/start', params=tokenpayload)
+    r = requests.post(ezdb.export + '/' + str(export_id) + '/start', headers=auth_headers(ezdb))
     check_status_code(r)
     return export_object, r.json()
 
 
 def check_export_status(ezdb, export_object):
-    tokenpayload = {
-        "token": ezdb.token
-    }
     export_id = export_object.id
-    r = requests.get(ezdb.export + '/' + str(export_id), params=tokenpayload)
+    r = requests.get(ezdb.export + '/' + str(export_id), headers=auth_headers(ezdb))
     check_status_code(r)
     return r.json()
 
 
 def download_export(ezdb, export_object, local_path, metadata_obj, filenamePrefix):
     logger.info('Downloading export')
-    tokenpayload = {
-        "token": ezdb.token
-    }
     export_id = export_object.id
-    r =  requests.get(ezdb.export + '/{}/zip'.format(export_id), params=tokenpayload)
+    r =  requests.get(ezdb.export + '/{}/zip'.format(export_id), headers=auth_headers(ezdb))
     check_status_code(r)
     z = zipfile.ZipFile(io.BytesIO(r.content))
     
@@ -609,11 +586,8 @@ def download_export(ezdb, export_object, local_path, metadata_obj, filenamePrefi
 
 def delete_export(ezdb, export_object):
     logger.info('Cleaning up (deleting remote export)')
-    tokenpayload = {
-        "token": ezdb.token
-    }
     export_id = export_object.id
-    r = requests.delete(ezdb.export + '/' + str(export_id), params=tokenpayload)
+    r = requests.delete(ezdb.export + '/' + str(export_id), headers=auth_headers(ezdb))
     check_status_code(r)
     return 0
   
@@ -706,58 +680,10 @@ Print the Root Menu About
 
 
 def root_menu_about(ezdb):
-    aboutDetails = {
-        "api": "",
-        "server_version": "",
-        "user-schema": "",
-        "solution": "",
-        "instance": "",
-        "db-name": "",
-        "Plugins": "",
-        "Optionen": "",
-        "last-modified": "",
-        "Fivegit": "",
-        "CUIgit": "",
-        "Style": "",
-        "server": ""
-    }
-
-    logger.info(ezdb.header)
-
-    instance = getVal(ezdb.content, "instance")
-    for key, value in instance.items():
-        if key in aboutDetails:
-            aboutDetails[key] = value
-
-        # Instance code is labelled as 'name' in dict
-        if key == "name":
-            aboutDetails["instance"] = value
-
-    for key, value in ezdb.header.items():
-        if key in aboutDetails:
-            aboutDetails[key] = value
-
-    # Get Plugins
-    logger.info("get plugins")
-    r = requests.get(ezdb.plugin)
-    check_status_code(r)
-    ezdb.plugins = r.json()["plugins"]
-
-    plgns = []
-    for plg in ezdb.plugins:
-        plgns.append(plg["name"])
-
-    aboutDetails["Plugins"] = plgns
-
-    # Get Server Info
-    payload = {
-        "token": ezdb.token
-    }
-    logger.info("get server info")
-    r = requests.get(ezdb.server, params=payload)
-    check_status_code(r)
-
-    pretty_printer(aboutDetails)
+    raise NotImplementedError(
+        "root_menu_about relied on easydb 5 session and plugin status endpoints; "
+        "not migrated to fylr (see GET /api/v1/settings and /api/v1/system/status)."
+    )
 
 
 """
@@ -797,8 +723,11 @@ def pretty_printer(dict):
 
 def check_status_code(response, exit_on_failure=False):
     if response.status_code != 200:
-        logger.info("got status code %s: %s" %
-              (response.status_code, json.dumps(response.json(), indent=4)))
+        try:
+            body = json.dumps(response.json(), indent=4)
+        except ValueError:
+            body = response.text
+        logger.info("got status code %s: %s" % (response.status_code, body))
         if exit_on_failure:
             logger.error("exit after unexpected status code")
             print("exit after unexpected status code")
@@ -812,8 +741,8 @@ error_message
 def server_url_error_message(str, err):
     logger.error("URL is invalid")
     print("URL is invalid")
-    logger.error("{0} raises {1}").format(str, err)
-    print("{0} raises {1}").format(str, err)
+    logger.error("{0} raises {1}".format(str, err))
+    print("{0} raises {1}".format(str, err))
     # sys.exit()
     exit(1)
 
