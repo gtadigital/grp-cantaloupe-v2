@@ -11,6 +11,7 @@ from PIL import Image
 import PIL
 from tqdm import tqdm
 from lib.Metadata import ItemMetadata
+from utils.easydb import Session, authenticate_session, deauthenticate_session, auth_headers
 from utils.logger_helper import setup_logger
 
 logger = setup_logger()
@@ -29,12 +30,12 @@ warnings.filterwarnings(
 NAMESPACE = {'ns': '*'}
 
 # Constants
-ACCEPTED_IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.tif', '.bmp', '.gif', '.heic')
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X x.y; rv:42.0) Gecko/20100101 Firefox/42.0'
 }
 MAX_RETRIES = 3
 REQUEST_TIMEOUT = 3  # seconds for requests
+EASYDB_URL = 'https://collections.gta.arch.ethz.ch'
 
 # Paths
 dataFolder = "/data/"
@@ -64,9 +65,16 @@ metadata = ItemMetadata(metadata_dir)
 session = requests.Session()
 session.headers.update(HEADERS)
 
+# fylr serves the files only to authenticated users (same credentials as the data download)
+ezdb = Session(EASYDB_URL, client_id=os.environ.get('FYLR_CLIENT_ID'))
+ezdb._setLogin(os.environ.get('LOGIN'))
+ezdb._setPassword(os.environ.get('PASSWORD'))
+authenticate_session(ezdb)
+session.headers.update(auth_headers(ezdb))
+
 
 def download_image(_system_object_id, image_url, xml_filename, writer):
-    if not image_url or not image_url.lower().endswith(ACCEPTED_IMAGE_EXTS):
+    if not image_url:
         logger.warning("Skipping invalid image: %s %s", _system_object_id, image_url)
         return
 
@@ -99,7 +107,7 @@ def download_image(_system_object_id, image_url, xml_filename, writer):
             logger.warning("Could not download image for %s after %d attempts: %s", _system_object_id, attempts, image_url)
             return
 
-        if image_url.lower().endswith('.heic'):
+        if pillow_heif.is_supported(BytesIO(r.content)):
             heif_file = pillow_heif.read_heif(BytesIO(r.content))
             img = Image.frombytes(heif_file.mode, heif_file.size, heif_file.data, "raw", heif_file.mode, heif_file.stride)
         else:
@@ -115,7 +123,7 @@ def download_image(_system_object_id, image_url, xml_filename, writer):
 
 
 def download_pdf(_system_object_id, pdf_url, xml_filename, writer):
-    if not pdf_url or not pdf_url.strip().lower().endswith(".pdf"):
+    if not pdf_url or not pdf_url.strip():
         return
 
     if pdf_url == metadata.getLatestPdfDownloadUrlForFile(xml_filename):
@@ -169,13 +177,16 @@ with open(f'{logsFolder}to_db_{date}.csv', 'w', newline='', encoding='utf-8') as
 
     image_writer = csv.writer(img_csv_file)
     pdf_writer = csv.writer(pdf_csv_file)
-    for row in tqdm(data[offset:offset + limit]):
-        _system_object_id = row['_system_object_id']
-        xml_filename = row["filename"]
-        image_url = row['image_url']
-        pdf_url = row['pdf_url']
-        
-        download_image(_system_object_id, image_url, xml_filename, image_writer)
-        download_pdf(_system_object_id, pdf_url, xml_filename, pdf_writer)
+    try:
+        for row in tqdm(data[offset:offset + limit]):
+            _system_object_id = row['_system_object_id']
+            xml_filename = row["filename"]
+            image_url = row['image_url']
+            pdf_url = row['pdf_url']
+
+            download_image(_system_object_id, image_url, xml_filename, image_writer)
+            download_pdf(_system_object_id, pdf_url, xml_filename, pdf_writer)
+    finally:
+        deauthenticate_session(ezdb)
 
 logger.info(f"Download complete. Lists of downloaded files saved to {logsFolder}to_db_{date}.csv and {logsFolder}to_db_pdf_{date}.csv")
