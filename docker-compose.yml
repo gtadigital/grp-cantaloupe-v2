@@ -22,4 +22,5 @@ services:
             - COMPOSE_PROJECT_NAME=${PROJECT_NAME}
             - LOGIN=${LOGIN}
             - PASSWORD=${PASSWORD}
+            - FYLR_CLIENT_ID=${FYLR_CLIENT_ID}
             - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
