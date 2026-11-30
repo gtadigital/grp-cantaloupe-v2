@@ -1,6 +1,6 @@
 import json
 from datetime import datetime
-from os import listdir
+from os import listdir, replace
 from os.path import join, exists, isfile
 from lxml import etree
 
@@ -261,5 +261,8 @@ class ItemMetadata:
         """
         Writes the metadata to the metadata file.
         """
-        with open(self.metadataFile, 'w') as f:
+        # write to a temporary file first so an interrupted run cannot leave a truncated metadata file
+        tmpFile = f"{self.metadataFile}.tmp"
+        with open(tmpFile, 'w') as f:
             json.dump(self.metadata, f, indent=4)
+        replace(tmpFile, self.metadataFile)

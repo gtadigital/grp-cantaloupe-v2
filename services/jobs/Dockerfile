@@ -1,4 +1,4 @@
-FROM python:3.8-slim
+FROM python:3.11-slim-bookworm
 
 ENV LANG=en_US.UTF-8 \
     LANGUAGE=en_US:en \

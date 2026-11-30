@@ -7,7 +7,10 @@ named `id_url_table.csv` in the specified output directory.
 
 Note:
     - The XML files may or may not declare consistent namespaces. This script uses a wildcard namespace selector.
-    - Only the first valid image version per file is extracted (i.e., version with name='original' and class='image').
+    - The first image file (and the first pdf) of an object is used. The URL is the `deep_link_url` that fylr lists
+      for its 'original' version; for pdfs the image is the 'preview' version of the pdf.
+    - fylr only lists the file versions if the export asks for them (eas_fields in utils/easydb.py).
+      The links need a bearer token (see download_assets_grp.py).
 
 Usage:
     python extract_system_object_ids_and_urls.py /path/to/input_dir /path/to/output_dir
@@ -37,14 +40,44 @@ logger = setup_logger()
 NAMESPACE = {'ns': '*'}
 
 
-def get_download_url_from_versions(versions, file_class):
-    for version in versions:
-        class_elem = version.find("ns:class", NAMESPACE)
-        if class_elem is not None and class_elem.text.strip() == file_class:
-            download_url_elem = version.find("ns:download_url", NAMESPACE)
-            if download_url_elem is not None and download_url_elem.text.strip():
-                return download_url_elem.text.strip()
+ACCEPTED_IMAGE_EXTS = ('png', 'jpg', 'jpeg', 'tif', 'bmp', 'gif', 'heic')
+FILES_XPATH = ".//ns:do_grpm_06/ns:do_digitalobject/ns:files/ns:file"
+
+
+def find_file(files, file_class, extensions):
+    """Return the first <file> of the given class whose extension is accepted."""
+    for file_elem in files:
+        class_elem = file_elem.find("ns:class", NAMESPACE)
+        extension_elem = file_elem.find("ns:extension", NAMESPACE)
+        if (class_elem is not None and class_elem.text.strip() == file_class
+                and extension_elem is not None and extension_elem.text.strip().lower() in extensions):
+            return file_elem
     return None
+
+
+def get_download_url_from_versions(file_elem, version_name):
+    """
+    Return the deep link fylr lists for a version ('original' or 'preview') of a file, or None.
+    fylr no longer serves the old /eas/partitions download_url.
+    """
+    if file_elem is None:
+        return None
+    for version in file_elem.findall("ns:versions/ns:version", NAMESPACE):
+        deep_link_elem = version.find("ns:deep_link_url", NAMESPACE)
+        if version.get("name") == version_name and deep_link_elem is not None and deep_link_elem.text.strip():
+            return deep_link_elem.text.strip()
+    return None
+
+
+# Fallback in case fylr stops listing the versions: the link can be built from the object's _uuid and the file's
+# eas-id.
+# FYLR_URL = 'https://collections.gta.arch.ethz.ch'
+#
+# def build_deep_link(object_uuid, file_elem, preview=False):
+#     eas_id = file_elem.find("ns:eas-id", NAMESPACE)
+#     url = f"{FYLR_URL}/api/v1/objects/uuid/{object_uuid}/file/id/{eas_id.text.strip()}"
+#     return url + "/file_version/name/preview" if preview else url
+
 
 def extract_data_from_xml(xml_file):
     """Extract _system_object_id and download_url from an XML file."""
@@ -60,22 +93,25 @@ def extract_data_from_xml(xml_file):
 
         _system_object_id = _system_object_id.text.strip()
 
-        # Find all <version> elements inside <versions> with @name='original'
-        versions = root.findall(".//ns:do_grpm_06/ns:do_digitalobject/ns:files/ns:file/ns:versions/ns:version[@name='original']", NAMESPACE)
-        
-        # Find the first <version> element with <class> = "image" and extract the <download_url> element
-        download_url = get_download_url_from_versions(versions, "image")
-        download_office_url = get_download_url_from_versions(versions, "office")
+        files = root.findall(FILES_XPATH, NAMESPACE)
+        image_file = find_file(files, "image", ACCEPTED_IMAGE_EXTS)
+        pdf_file = find_file(files, "office", ("pdf",))
 
-        # Check for pdfs
-        if download_office_url is not None and download_office_url.endswith(".pdf"):
-            preview_versions = root.findall(".//ns:do_grpm_06/ns:do_digitalobject/ns:files/ns:file/ns:versions/ns:version[@name='preview']", NAMESPACE)
-            download_url = get_download_url_from_versions(preview_versions, "image")
+        download_url = get_download_url_from_versions(image_file, "original")
+        download_office_url = get_download_url_from_versions(pdf_file, "original")
+
+        # Check for pdfs: the image is then the preview of the pdf
+        if download_office_url is not None:
+            download_url = get_download_url_from_versions(pdf_file, "preview")
+
+        # Fallback (see build_deep_link above):
+        # object_uuid = root.find(".//ns:do_grpm_06/ns:_uuid", NAMESPACE).text.strip()
+        # download_url = download_url or build_deep_link(object_uuid, image_file)
 
         if not download_url:
             logger.debug(f"!! No valid image download_url found in {xml_file}")
-            for version in versions:
-                class_elem = version.find("ns:class", NAMESPACE)
+            for file_elem in files:
+                class_elem = file_elem.find("ns:class", NAMESPACE)
                 if class_elem is not None:
                     logger.debug(f"!! file type: {class_elem.text.strip()}")
             return None
