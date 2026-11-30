@@ -1,5 +1,5 @@
 # based on https://github.com/MITLibraries/docker-cantaloupe/blob/master/Dockerfile
-FROM debian:buster
+FROM debian:bookworm
 
 ENV CANTALOUPE_VERSION=5.0
 
