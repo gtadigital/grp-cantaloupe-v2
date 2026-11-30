@@ -100,6 +100,7 @@ class Export:
     _exportid = None
     
     def __init__(self, object_type, isSample):
+        self.eas_fields = {}
         if object_type == 'person':
             self.name = 'ETL Process Person [Production]'
             self.tags = [88]
@@ -141,6 +142,20 @@ class Export:
             self.objecttypes = ['do_grpm_06']
             self.pool_fields = ['do_grpm_06._pool.pool._id']
             self.pool_ids = [125] if isSample else [26, 59]
+            # fylr only lists the file versions (with deep_link_url) in the XML when the export asks for them.
+            # 'files': False keeps the binary files out of the export. The original is needed for images and pdfs,
+            # the preview for the image of a pdf
+            # 'include_non_preferred': without it fylr only lists the preferred file of an object in the XML.
+            self.eas_fields = {
+                'do_grpm_06.do_digitalobject': {
+                    'files': False,
+                    'include_non_preferred': True,
+                    'data': [
+                        {'type': 'original', 'format': 'long'},
+                        {'type': 'version', 'version': 'office.preview', 'format': 'long'},
+                    ],
+                }
+            }
             
         elif object_type == 'oeuvre':
         # elif object_type == 'oeu':
@@ -211,6 +226,7 @@ def getExportDict(export, isSample, object_ids=None):
     export_dict['export']['name'] = export.name
     export_dict['export']['search']['objecttypes'] = export.objecttypes
     export_dict['export']['search']['search'] = search_list
+    export_dict['export']['eas_fields'] = export.eas_fields
     
     return export_dict
 
@@ -292,12 +308,22 @@ class Session:
 
 
 
+def to_fylr_timestamp(value):
+    """
+    fylr's range filter needs ISO 8601, while the metadata file stores UTC as
+    'YYYY-MM-DD HH:MM:SS.000'.
+    """
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return "1970-01-01T00:00:00Z"
+
+
 def check_for_updates(ezdb, objecttype, lastUpdated):
     """
     Check if there are any updated objects since the last download.
     """
     headers = auth_headers(ezdb)
-    
     if objecttype == 'person':
         objecttypes = ['act_grpm_0103']
         tags = [88]
@@ -340,19 +366,16 @@ def check_for_updates(ezdb, objecttype, lastUpdated):
         "tags": tags,
         "objecttypes": objecttypes,
         "languages": ["de-DE"],
-        "limit": 1,
-        "offset": 0,
-        "sort": [{"field": "_last_modified", "order": "DESC"}]
+        # fylr cannot sort by _last_modified, so the server filters on it and only the hit count is read
+        "search": [{"type": "range", "field": "_last_modified", "from": to_fylr_timestamp(lastUpdated)}],
+        "limit": 0,
     }
 
-    response = requests.post(ezdb.search, json=payload, headers=headers)
+    response = requests.post(ezdb.search, json=payload, headers=headers, timeout=60)
     if response.status_code == 200:
-        data = response.json()
-        updated_objects = data.get("objects", [])
-        lastUpdatedServer = updated_objects[0]["_last_modified"]
-                
-        if lastUpdatedServer > lastUpdated:
-            logger.info("There are modifications since the last download. Creating new export...")
+        count = response.json().get("count", 0)
+        if count > 0:
+            logger.info(f"There are {count} modifications since the last download. Creating new export...")
             return True
     else:
         logger.error(f"Failed to fetch data: {response.status_code}")
@@ -417,11 +440,16 @@ def authenticate_session(ezdb):
 def deauthenticate_session(ezdb):
     """
     Revoke the access token (RFC 7009).
+    Requires client_id to be sent with the revocation request.
     """
     logger.info("deauthenticate session (revoke access token)")
     r = requests.post(
         ezdb.revoke_url,
-        data={"token": ezdb.token, "token_type_hint": "access_token"},
+        data={
+            "token": ezdb.token,
+            "token_type_hint": "access_token",
+            "client_id": ezdb.client_id,
+        },
         timeout=30,
     )
     check_status_code(r)
@@ -530,11 +558,12 @@ def check_export_status(ezdb, export_object):
     return r.json()
 
 
-def download_export(ezdb, export_object, local_path, metadata_obj, filenamePrefix):
+def download_export(ezdb, export_object, local_path, metadata_obj, filenamePrefix, last_updated=None):
     logger.info('Downloading export')
     export_id = export_object.id
-    r =  requests.get(ezdb.export + '/{}/zip'.format(export_id), headers=auth_headers(ezdb))
+    r =  requests.get(ezdb.export + '/{}/zip/'.format(export_id), headers=auth_headers(ezdb))
     check_status_code(r)
+    r.raise_for_status()
     z = zipfile.ZipFile(io.BytesIO(r.content))
     
     namespace = {'ns': 'https://schema.easydb.de/EASYDB/1.0/objects/'}
@@ -575,8 +604,7 @@ def download_export(ezdb, export_object, local_path, metadata_obj, filenamePrefi
             
         metadata_obj.setLastUpdatedForFile(filename, lastModifiedText, write=False)
         
-    # Update metadata with the current download start time
-    newlastUpdatedModule = datetime.now(pytz.utc)
+    newlastUpdatedModule = last_updated or datetime.now(pytz.utc)
     logger.info(f'New last update module: {newlastUpdatedModule}')
     metadata_obj.setLastUpdated(newlastUpdatedModule)
         
@@ -593,6 +621,8 @@ def delete_export(ezdb, export_object):
   
 
 def run_export_pipeline(ezdb, objecttype, path, metadata_obj, filenamePrefix, pools=None, isSample=False, pool_chunk_size=30000):
+    # Taken before the export is created, so objects saved while it runs are caught by the next update check
+    export_started_at = datetime.now(pytz.utc)
     check_purge_export(ezdb)
 
     # If pools: expand them to object ids and chunk those ids.
@@ -642,7 +672,10 @@ def run_export_pipeline(ezdb, objecttype, path, metadata_obj, filenamePrefix, po
 
             curr_state = export_check_json.get('_state')
             logger.info(f'Export state: {curr_state}')
-            if curr_state == 'done':
+            if curr_state in ('done', 'done_with_warnings'):
+                if curr_state == 'done_with_warnings':
+                    # fylr leaves out files that failed or are not ready yet; the warnings are in the export's EXPORT_FINISH event
+                    logger.warning("Export finished with warnings")
                 logger.info("done")
                 break
             if curr_state == 'failed':
@@ -650,9 +683,9 @@ def run_export_pipeline(ezdb, objecttype, path, metadata_obj, filenamePrefix, po
                 break
             time.sleep(2)
 
-        if curr_state == 'done':
+        if curr_state in ('done', 'done_with_warnings'):
             try:
-                download_export(ezdb, export_object, path, metadata_obj, filenamePrefix)
+                download_export(ezdb, export_object, path, metadata_obj, filenamePrefix, last_updated=export_started_at)
             except Exception:
                 logger.exception("download_export failed for chunk %d", idx)
         else:
